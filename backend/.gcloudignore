@@ -1,0 +1,9 @@
+# Files gcloud app deploy will NOT upload. Its presence stops gcloud falling back
+# to .gitignore, which would wrongly skip the built frontend in public/.
+.gcloudignore
+.git
+.gitignore
+node_modules/
+.env
+.env.*
+app.yaml.example

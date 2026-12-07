@@ -1,10 +1,14 @@
 
 const mysql = require('mysql2/promise');
-const fs = require('fs');
-const path = require('path');
 require('dotenv').config();
 
+// No TLS options here: the App Engine socket and the Cloud SQL Auth Proxy both
+// encrypt the connection to Cloud SQL themselves.
+
 const pool = mysql.createPool({
+    // On App Engine, Cloud SQL is reached through a Unix socket that App Engine
+    // provides at /cloudsql/<connection name>; host and port are ignored then.
+    socketPath: process.env.DB_SOCKET_PATH || undefined,
     host: process.env.DB_HOST,
     port: Number(process.env.DB_PORT),
     user: process.env.DB_USER,
@@ -13,14 +17,7 @@ const pool = mysql.createPool({
 
     waitForConnections: true,
     connectionLimit: 5,
-    queueLimit: 0,
-
-    ssl: {
-        ca: fs.readFileSync(
-            path.join(__dirname, '../certs/global-bundle.pem')
-        ),
-        rejectUnauthorized: true
-    }
+    queueLimit: 0
 });
 
 module.exports = pool;

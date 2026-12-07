@@ -1,0 +1,11 @@
+# Copy to app.yaml (gitignored: it holds secrets) and fill in, then run
+# `gcloud app deploy` from this folder.
+runtime: nodejs22
+
+env_variables:
+  # Instance connection name from the Cloud SQL instance's Overview page.
+  DB_SOCKET_PATH: /cloudsql/PROJECT_ID:us-east4:INSTANCE_NAME
+  DB_USER: expense_app
+  DB_PASSWORD: replace-me
+  DB_NAME: expense_tracker
+  JWT_SECRET: replace-with-random-secret-at-least-32-characters

@@ -1,4 +1,5 @@
-const API_BASE = import.meta.env.VITE_API_URL || 'http://localhost:3000/api';
+// Same origin as the page: Express serves both in production, Vite proxies /api in dev.
+const API_BASE = '/api';
 const TOKEN_KEY = 'ledger_token';
 
 let unauthorizedHandler = null;

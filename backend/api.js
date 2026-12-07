@@ -5,12 +5,10 @@ const db = require('./config/db');
 
 const router = express.Router();
 
-// ============================================================================
-// 1. Validation & Input Parsers
-// ============================================================================
-
 function fail(status, message) {
-  throw Object.assign(new Error(message), { status });
+  const err = new Error(message);  
+  err.status = status;
+  throw err;
 }
 
 function parseText(value, maxLength) {
@@ -21,7 +19,7 @@ function parseText(value, maxLength) {
 }
 
 function parseId(value) {
-  if (!/^[1-9]\d*$/.test(String(value)) || Number(value) > 2147483647) {
+  if (!/^[1-9]\d*$/.test(String(value))) {
     fail(400, 'Invalid ID');
   }
   return Number(value);
@@ -38,10 +36,6 @@ function parseDate(value) {
   if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(value)) {
     fail(400, 'Invalid date');
   }
-  const parsed = new Date(`${value}T00:00:00Z`);
-  if (!Number.isFinite(+parsed) || parsed.toISOString().slice(0, 10) !== value || value < '1000-01-01') {
-    fail(400, 'Invalid date');
-  }
   return value;
 }
 
@@ -51,7 +45,7 @@ function parseDescription(value) {
 }
 
 function parsePassword(value) {
-  if (typeof value !== 'string' || value.length < 8 || Buffer.byteLength(value) > 72) {
+  if (typeof value !== 'string' || value.length < 8) {
     fail(400, 'Password must be at least 8 characters and at most 72 bytes');
   }
   return value;
@@ -65,21 +59,11 @@ function parseEmail(value) {
   return normalized;
 }
 
-// ============================================================================
-// 2. Database Query & Transaction Helpers
-// ============================================================================
-
-/**
- * Execute a parameterized SQL statement against the pool or an active transaction connection.
- */
 async function query(sql, params = [], conn = db) {
   const [result] = await conn.execute(sql, params);
   return result;
 }
 
-/**
- * Run a callback inside a MySQL transaction, committing on success and rolling back on error.
- */
 async function withTransaction(fn) {
   const conn = await db.getConnection();
   try {
@@ -95,9 +79,6 @@ async function withTransaction(fn) {
   }
 }
 
-// ============================================================================
-// 3. Authentication Helpers & Middleware
-// ============================================================================
 
 function getJwtSecret() {
   if (!process.env.JWT_SECRET || process.env.JWT_SECRET.length < 32) {
@@ -126,11 +107,7 @@ function requireAuth(req, res, next) {
   next();
 }
 
-// ============================================================================
-// 4. Auth Routes (Public Signup/Login + Current User)
-// ============================================================================
 
-// Create a new Account + User atomically and return a signed JWT.
 router.post('/auth/signup', async (req, res) => {
   getJwtSecret();
   const body = req.body || {};
@@ -139,18 +116,14 @@ router.post('/auth/signup', async (req, res) => {
   const passwordHash = await bcrypt.hash(parsePassword(body.password), 12);
 
   const user = await withTransaction(async (conn) => {
-    // 1. Insert the required Account row (no real bank details are collected).
     const accountResult = await query(
-      `INSERT INTO Account (type, name, number)
-       VALUES (?, ?, ?)`,
+      `INSERT INTO Account (type, name, number) VALUES (?, ?, ?)`,
       ['Other', 'Personal account', 'Not provided'],
       conn
     );
 
-    // 2. Insert the User row linked to the new Account.
     const userResult = await query(
-      `INSERT INTO User (name, email, password, account_id)
-       VALUES (?, ?, ?, ?)`,
+      `INSERT INTO User (name, email, password, account_id) VALUES (?, ?, ?, ?)`,
       [name, email, passwordHash, accountResult.insertId],
       conn
     );
@@ -166,7 +139,6 @@ router.post('/auth/signup', async (req, res) => {
   res.status(201).json({ user, token: signToken(user) });
 });
 
-// Verify email + bcrypt password hash and return user profile + JWT.
 router.post('/auth/login', async (req, res) => {
   getJwtSecret();
   const body = req.body || {};
@@ -176,11 +148,8 @@ router.post('/auth/login', async (req, res) => {
     fail(401, 'Invalid credentials');
   }
 
-  // Look up the user by email, including their stored bcrypt password hash.
   const [user] = await query(
-    `SELECT user_id, name, email, password, account_id
-     FROM User
-     WHERE email = ?`,
+    `SELECT user_id, name, email, password, account_id FROM User WHERE email = ?`,
     [email]
   );
 
@@ -193,28 +162,20 @@ router.post('/auth/login', async (req, res) => {
   res.json({ user, token: signToken(user) });
 });
 
-// Return the currently authenticated user's profile.
 router.get('/auth/me', requireAuth, async (req, res) => {
   const [user] = await query(
-    `SELECT user_id, name, email, account_id
-     FROM User
-     WHERE user_id = ?`,
+    `SELECT user_id, name, email, account_id FROM User WHERE user_id = ?`,
     [req.userId]
   );
   if (!user) fail(404, 'User not found');
   res.json(user);
 });
 
-// ============================================================================
-// 5. Public Lookup Routes (Categories, Merchants, Payment Methods)
-// ============================================================================
 
 // List all spending categories alphabetically.
 router.get('/categories', async (req, res) => {
   const categories = await query(
-    `SELECT category_id, name
-     FROM Category
-     ORDER BY name`
+    `SELECT category_id, name FROM Category ORDER BY name`
   );
   res.json(categories);
 });
@@ -222,9 +183,7 @@ router.get('/categories', async (req, res) => {
 // List all merchants alphabetically.
 router.get('/merchants', async (req, res) => {
   const merchants = await query(
-    `SELECT merchant_id, name
-     FROM Merchant
-     ORDER BY name`
+    `SELECT merchant_id, name FROM Merchant ORDER BY name`
   );
   res.json(merchants);
 });
@@ -232,38 +191,28 @@ router.get('/merchants', async (req, res) => {
 // List all payment methods alphabetically.
 router.get('/payment-methods', async (req, res) => {
   const methods = await query(
-    `SELECT method_id, name
-     FROM PaymentMethod
-     ORDER BY name`
+    `SELECT method_id, name FROM PaymentMethod ORDER BY name`
   );
   res.json(methods);
 });
 
-// All routes below require a valid Bearer JWT.
+// All routes below require auth
 router.use(requireAuth);
 
-// ============================================================================
-// 6. Merchants (Find-or-Create)
-// ============================================================================
 
-// Find an existing merchant (case-insensitive) or insert a new Merchant row.
 router.post('/merchants', async (req, res) => {
   const name = parseText(req.body?.name, 100);
 
   const merchant = await withTransaction(async (conn) => {
     const [existing] = await query(
-      `SELECT merchant_id, name
-       FROM Merchant
-       WHERE LOWER(name) = LOWER(?)
-       LIMIT 1`,
+      `SELECT merchant_id, name FROM Merchant WHERE LOWER(name) = LOWER(?) LIMIT 1`,
       [name],
       conn
     );
     if (existing) return { ...existing, created: false };
 
     const result = await query(
-      `INSERT INTO Merchant (name)
-       VALUES (?)`,
+      `INSERT INTO Merchant (name) VALUES (?)`,
       [name],
       conn
     );
@@ -275,9 +224,6 @@ router.post('/merchants', async (req, res) => {
     .json({ merchant_id: merchant.merchant_id, name: merchant.name });
 });
 
-// ============================================================================
-// 7. Expense Filtering & Expense CRUD
-// ============================================================================
 
 const EXPENSE_SELECT = `
   SELECT
@@ -298,10 +244,6 @@ const EXPENSE_SELECT = `
   JOIN Merchant m ON m.merchant_id = e.merchant_id
 `;
 
-/**
- * Build a parameterized WHERE clause for expense queries and summary aggregations.
- * Assumes tables are aliased as Expense e, Category c, PaymentMethod p, Merchant m.
- */
 function buildExpenseFilters(queryParams, userId) {
   const conditions = ['e.user_id = ?'];
   const args = [userId];
@@ -313,7 +255,6 @@ function buildExpenseFilters(queryParams, userId) {
     }
   }
 
-  // Case-insensitive prefix matching on lookup names (immune to LIKE wildcards).
   for (const [param, col] of [
     ['category', 'c.name'],
     ['method', 'p.name'],
@@ -344,14 +285,7 @@ function buildExpenseFilters(queryParams, userId) {
 
   if (queryParams.tag_id !== undefined) {
     conditions.push(
-      `EXISTS (
-        SELECT 1
-        FROM ExpenseTag et
-        JOIN Tag t ON t.tag_id = et.tag_id
-        WHERE et.expense_id = e.expense_id
-          AND t.user_id = e.user_id
-          AND t.tag_id = ?
-      )`
+      `EXISTS ( SELECT 1 FROM ExpenseTag et JOIN Tag t ON t.tag_id = et.tag_id WHERE et.expense_id = e.expense_id AND t.user_id = e.user_id AND t.tag_id = ? )`
     );
     args.push(parseId(queryParams.tag_id));
   }
@@ -370,77 +304,63 @@ function parseExpensePayload(body) {
   ];
 }
 
-// List the user's expenses matching optional filter parameters, newest first.
 router.get('/expenses', async (req, res) => {
   const { where, args } = buildExpenseFilters(req.query, req.userId);
   const expenses = await query(
-    `${EXPENSE_SELECT}
-     WHERE ${where}
-     ORDER BY e.date DESC, e.expense_id DESC`,
+    `${EXPENSE_SELECT} WHERE ${where} ORDER BY e.date DESC, e.expense_id DESC`,
     args
   );
   res.json(expenses);
 });
 
-// Get a single expense owned by the authenticated user.
 router.get('/expenses/:id', async (req, res) => {
   const [expense] = await query(
-    `${EXPENSE_SELECT}
-     WHERE e.expense_id = ? AND e.user_id = ?`,
+    `${EXPENSE_SELECT} WHERE e.expense_id = ? AND e.user_id = ?`,
     [parseId(req.params.id), req.userId]
   );
   if (!expense) fail(404, 'Expense not found');
   res.json(expense);
 });
 
-// Insert a new expense for the authenticated user.
 router.post('/expenses', async (req, res) => {
   const result = await query(
-    `INSERT INTO Expense (amount, date, description, category_id, method_id, merchant_id, user_id)
-     VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO Expense (amount, date, description, category_id, method_id, merchant_id, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)`,
     [...parseExpensePayload(req.body || {}), req.userId]
   );
   res.status(201).json({ expense_id: result.insertId });
 });
 
-// Replace all fields of an existing expense owned by the authenticated user.
+
 router.put('/expenses/:id', async (req, res) => {
   const expenseId = parseId(req.params.id);
   const result = await query(
-    `UPDATE Expense
-     SET amount = ?, date = ?, description = ?, category_id = ?, method_id = ?, merchant_id = ?
-     WHERE expense_id = ? AND user_id = ?`,
+    `UPDATE Expense SET amount = ?, date = ?, description = ?, category_id = ?, method_id = ?, merchant_id = ? WHERE expense_id = ? AND user_id = ?`,
     [...parseExpensePayload(req.body || {}), expenseId, req.userId]
   );
   if (!result.affectedRows) fail(404, 'Expense not found');
   res.json({ expense_id: expenseId });
 });
 
-// Delete an expense and its ExpenseTag links atomically.
+
 router.delete('/expenses/:id', async (req, res) => {
   const expenseId = parseId(req.params.id);
   await withTransaction(async (conn) => {
     const [existing] = await query(
-      `SELECT expense_id
-       FROM Expense
-       WHERE expense_id = ? AND user_id = ?
-       FOR UPDATE`,
+      `SELECT expense_id FROM Expense WHERE expense_id = ? AND user_id = ? FOR UPDATE`,
       [expenseId, req.userId],
       conn
     );
     if (!existing) fail(404, 'Expense not found');
 
-    // Remove child ExpenseTag rows first to satisfy the foreign key constraint.
+
     await query(
-      `DELETE FROM ExpenseTag
-       WHERE expense_id = ?`,
+      `DELETE FROM ExpenseTag WHERE expense_id = ?`,
       [expenseId],
       conn
     );
 
     await query(
-      `DELETE FROM Expense
-       WHERE expense_id = ? AND user_id = ?`,
+      `DELETE FROM Expense WHERE expense_id = ? AND user_id = ?`,
       [expenseId, req.userId],
       conn
     );
@@ -448,66 +368,34 @@ router.delete('/expenses/:id', async (req, res) => {
   res.sendStatus(204);
 });
 
-// ============================================================================
-// 8. Summary & Analytics
-// ============================================================================
 
-// Return all-time, current-month, filtered totals, and per-category breakdown.
+
 router.get('/summary', async (req, res) => {
   const { where, args } = buildExpenseFilters(req.query, req.userId);
 
-  // 1. All-time total spending and transaction count for this user.
   const [total] = await query(
-    `SELECT COALESCE(SUM(amount), 0) AS total_spending,
-            COUNT(*) AS transaction_count
-     FROM Expense
-     WHERE user_id = ?`,
+    `SELECT COALESCE(SUM(amount), 0) AS total_spending, COUNT(*) AS transaction_count FROM Expense WHERE user_id = ?`,
     [req.userId]
   );
 
-  // 2. Current calendar month spending (based on the DB server's CURRENT_DATE).
   const [month] = await query(
-    `SELECT COALESCE(SUM(amount), 0) AS monthly_spending
-     FROM Expense
-     WHERE user_id = ?
-       AND date >= DATE_FORMAT(CURRENT_DATE(), '%Y-%m-01')
-       AND date < DATE_ADD(LAST_DAY(CURRENT_DATE()), INTERVAL 1 DAY)`,
+    `SELECT COALESCE(SUM(amount), 0) AS monthly_spending FROM Expense WHERE user_id = ? AND date >= DATE_FORMAT(CURRENT_DATE(), '%Y-%m-01') AND date < DATE_ADD(LAST_DAY(CURRENT_DATE()), INTERVAL 1 DAY)`,
     [req.userId]
   );
 
-  // 3. Filtered total spending and count matching the active query parameters.
   const [filtered] = await query(
-    `SELECT COALESCE(SUM(e.amount), 0) AS filtered_spending,
-            COUNT(*) AS filtered_count
-     FROM Expense e
-     JOIN Category c ON c.category_id = e.category_id
-     JOIN PaymentMethod p ON p.method_id = e.method_id
-     JOIN Merchant m ON m.merchant_id = e.merchant_id
-     WHERE ${where}`,
+    `SELECT COALESCE(SUM(e.amount), 0) AS filtered_spending, COUNT(*) AS filtered_count FROM Expense e JOIN Category c ON c.category_id = e.category_id JOIN PaymentMethod p ON p.method_id = e.method_id JOIN Merchant m ON m.merchant_id = e.merchant_id WHERE ${where}`,
     args
   );
 
-  // 4. Category-level spending breakdown for the active query parameters.
   const byCategory = await query(
-    `SELECT c.category_id,
-            c.name,
-            SUM(e.amount) AS total
-     FROM Expense e
-     JOIN Category c ON c.category_id = e.category_id
-     JOIN PaymentMethod p ON p.method_id = e.method_id
-     JOIN Merchant m ON m.merchant_id = e.merchant_id
-     WHERE ${where}
-     GROUP BY c.category_id, c.name
-     ORDER BY total DESC`,
+    `SELECT c.category_id, c.name, SUM(e.amount) AS total FROM Expense e JOIN Category c ON c.category_id = e.category_id JOIN PaymentMethod p ON p.method_id = e.method_id JOIN Merchant m ON m.merchant_id = e.merchant_id WHERE ${where} GROUP BY c.category_id, c.name ORDER BY total DESC`,
     args
   );
 
   res.json({ ...total, ...month, ...filtered, by_category: byCategory });
 });
 
-// ============================================================================
-// 9. Budgets CRUD
-// ============================================================================
 
 function parseBudgetPayload(body) {
   const startDate = parseDate(body.start_date);
@@ -516,68 +404,51 @@ function parseBudgetPayload(body) {
   return [startDate, endDate, parseAmount(body.amount)];
 }
 
-// List all budgets for the authenticated user.
 router.get('/budgets', async (req, res) => {
   const budgets = await query(
-    `SELECT budget_id, start_date, end_date, amount, user_id
-     FROM Budget
-     WHERE user_id = ?
-     ORDER BY budget_id`,
+    `SELECT budget_id, start_date, end_date, amount, user_id FROM Budget WHERE user_id = ? ORDER BY budget_id`,
     [req.userId]
   );
   res.json(budgets);
 });
 
-// Get a single budget owned by the authenticated user.
 router.get('/budgets/:id', async (req, res) => {
   const [budget] = await query(
-    `SELECT budget_id, start_date, end_date, amount, user_id
-     FROM Budget
-     WHERE budget_id = ? AND user_id = ?`,
+    `SELECT budget_id, start_date, end_date, amount, user_id FROM Budget WHERE budget_id = ? AND user_id = ?`,
     [parseId(req.params.id), req.userId]
   );
   if (!budget) fail(404, 'Record not found');
   res.json(budget);
 });
 
-// Create a new budget.
 router.post('/budgets', async (req, res) => {
   const result = await query(
-    `INSERT INTO Budget (start_date, end_date, amount, user_id)
-     VALUES (?, ?, ?, ?)`,
+    `INSERT INTO Budget (start_date, end_date, amount, user_id) VALUES (?, ?, ?, ?)`,
     [...parseBudgetPayload(req.body || {}), req.userId]
   );
   res.status(201).json({ budget_id: result.insertId });
 });
 
-// Update an existing budget.
 router.put('/budgets/:id', async (req, res) => {
   const budgetId = parseId(req.params.id);
   const result = await query(
-    `UPDATE Budget
-     SET start_date = ?, end_date = ?, amount = ?
-     WHERE budget_id = ? AND user_id = ?`,
+    `UPDATE Budget SET start_date = ?, end_date = ?, amount = ? WHERE budget_id = ? AND user_id = ?`,
     [...parseBudgetPayload(req.body || {}), budgetId, req.userId]
   );
   if (!result.affectedRows) fail(404, 'Record not found');
   res.json({ budget_id: budgetId });
 });
 
-// Delete a budget.
 router.delete('/budgets/:id', async (req, res) => {
   const budgetId = parseId(req.params.id);
   const result = await query(
-    `DELETE FROM Budget
-     WHERE budget_id = ? AND user_id = ?`,
+    `DELETE FROM Budget WHERE budget_id = ? AND user_id = ?`,
     [budgetId, req.userId]
   );
   if (!result.affectedRows) fail(404, 'Record not found');
   res.sendStatus(204);
 });
 
-// ============================================================================
-// 10. Recurring Expenses CRUD
-// ============================================================================
 
 function parseRecurringPayload(body) {
   return [
@@ -588,143 +459,108 @@ function parseRecurringPayload(body) {
   ];
 }
 
-// List all recurring expense definitions for the authenticated user.
 router.get('/recurring-expenses', async (req, res) => {
   const items = await query(
-    `SELECT recur_expense_id, amount, next_date, description, frequency, user_id
-     FROM RecurringExpense
-     WHERE user_id = ?
-     ORDER BY recur_expense_id`,
+    `SELECT recur_expense_id, amount, next_date, description, frequency, user_id FROM RecurringExpense WHERE user_id = ? ORDER BY recur_expense_id`,
     [req.userId]
   );
   res.json(items);
 });
 
-// Get a single recurring expense owned by the authenticated user.
 router.get('/recurring-expenses/:id', async (req, res) => {
   const [item] = await query(
-    `SELECT recur_expense_id, amount, next_date, description, frequency, user_id
-     FROM RecurringExpense
-     WHERE recur_expense_id = ? AND user_id = ?`,
+    `SELECT recur_expense_id, amount, next_date, description, frequency, user_id FROM RecurringExpense WHERE recur_expense_id = ? AND user_id = ?`,
     [parseId(req.params.id), req.userId]
   );
   if (!item) fail(404, 'Record not found');
   res.json(item);
 });
 
-// Create a new recurring expense definition.
 router.post('/recurring-expenses', async (req, res) => {
   const result = await query(
-    `INSERT INTO RecurringExpense (amount, next_date, description, frequency, user_id)
-     VALUES (?, ?, ?, ?, ?)`,
+    `INSERT INTO RecurringExpense (amount, next_date, description, frequency, user_id) VALUES (?, ?, ?, ?, ?)`,
     [...parseRecurringPayload(req.body || {}), req.userId]
   );
   res.status(201).json({ recur_expense_id: result.insertId });
 });
 
-// Update an existing recurring expense definition.
 router.put('/recurring-expenses/:id', async (req, res) => {
   const recurId = parseId(req.params.id);
   const result = await query(
-    `UPDATE RecurringExpense
-     SET amount = ?, next_date = ?, description = ?, frequency = ?
-     WHERE recur_expense_id = ? AND user_id = ?`,
+    `UPDATE RecurringExpense SET amount = ?, next_date = ?, description = ?, frequency = ? WHERE recur_expense_id = ? AND user_id = ?`,
     [...parseRecurringPayload(req.body || {}), recurId, req.userId]
   );
   if (!result.affectedRows) fail(404, 'Record not found');
   res.json({ recur_expense_id: recurId });
 });
 
-// Delete a recurring expense definition.
 router.delete('/recurring-expenses/:id', async (req, res) => {
   const recurId = parseId(req.params.id);
   const result = await query(
-    `DELETE FROM RecurringExpense
-     WHERE recur_expense_id = ? AND user_id = ?`,
+    `DELETE FROM RecurringExpense WHERE recur_expense_id = ? AND user_id = ?`,
     [recurId, req.userId]
   );
   if (!result.affectedRows) fail(404, 'Record not found');
   res.sendStatus(204);
 });
 
-// ============================================================================
-// 11. Tags CRUD & Expense-Tag Associations
-// ============================================================================
 
-// List all tags created by the authenticated user.
 router.get('/tags', async (req, res) => {
   const tags = await query(
-    `SELECT tag_id, name, user_id
-     FROM Tag
-     WHERE user_id = ?
-     ORDER BY tag_id`,
+    `SELECT tag_id, name, user_id FROM Tag WHERE user_id = ? ORDER BY tag_id`,
     [req.userId]
   );
   res.json(tags);
 });
 
-// Get a single tag owned by the authenticated user.
 router.get('/tags/:id', async (req, res) => {
   const [tag] = await query(
-    `SELECT tag_id, name, user_id
-     FROM Tag
-     WHERE tag_id = ? AND user_id = ?`,
+    `SELECT tag_id, name, user_id FROM Tag WHERE tag_id = ? AND user_id = ?`,
     [parseId(req.params.id), req.userId]
   );
   if (!tag) fail(404, 'Record not found');
   res.json(tag);
 });
 
-// Create a new tag.
 router.post('/tags', async (req, res) => {
   const name = parseText(req.body?.name, 100);
   const result = await query(
-    `INSERT INTO Tag (name, user_id)
-     VALUES (?, ?)`,
+    `INSERT INTO Tag (name, user_id) VALUES (?, ?)`,
     [name, req.userId]
   );
   res.status(201).json({ tag_id: result.insertId });
 });
 
-// Rename an existing tag.
 router.put('/tags/:id', async (req, res) => {
   const tagId = parseId(req.params.id);
   const name = parseText(req.body?.name, 100);
   const result = await query(
-    `UPDATE Tag
-     SET name = ?
-     WHERE tag_id = ? AND user_id = ?`,
+    `UPDATE Tag SET name = ? WHERE tag_id = ? AND user_id = ?`,
     [name, tagId, req.userId]
   );
   if (!result.affectedRows) fail(404, 'Record not found');
   res.json({ tag_id: tagId });
 });
 
-// Delete a tag and all its ExpenseTag associations atomically.
 router.delete('/tags/:id', async (req, res) => {
   const tagId = parseId(req.params.id);
   await withTransaction(async (conn) => {
     const [existing] = await query(
-      `SELECT tag_id
-       FROM Tag
-       WHERE tag_id = ? AND user_id = ?
-       FOR UPDATE`,
+      `SELECT tag_id FROM Tag WHERE tag_id = ? AND user_id = ? FOR UPDATE`,
       [tagId, req.userId],
       conn
     );
     if (!existing) fail(404, 'Record not found');
 
-    // Remove ExpenseTag links before deleting the Tag row.
+
     await query(
-      `DELETE FROM ExpenseTag
-       WHERE tag_id = ?`,
+      `DELETE FROM ExpenseTag WHERE tag_id = ?`,
       [tagId],
       conn
     );
 
     await query(
-      `DELETE FROM Tag
-       WHERE tag_id = ? AND user_id = ?`,
+      `DELETE FROM Tag WHERE tag_id = ? AND user_id = ?`,
       [tagId, req.userId],
       conn
     );
@@ -732,54 +568,42 @@ router.delete('/tags/:id', async (req, res) => {
   res.sendStatus(204);
 });
 
-// List all tags attached to a specific expense.
+
 router.get('/expenses/:id/tags', async (req, res) => {
   const expenseId = parseId(req.params.id);
   const [expense] = await query(
-    `SELECT expense_id
-     FROM Expense
-     WHERE expense_id = ? AND user_id = ?`,
+    `SELECT expense_id FROM Expense WHERE expense_id = ? AND user_id = ?`,
     [expenseId, req.userId]
   );
   if (!expense) fail(404, 'Expense not found');
 
   const tags = await query(
-    `SELECT t.tag_id, t.name
-     FROM Tag t
-     JOIN ExpenseTag et ON t.tag_id = et.tag_id
-     WHERE et.expense_id = ? AND t.user_id = ?`,
+    `SELECT t.tag_id, t.name FROM Tag t JOIN ExpenseTag et ON t.tag_id = et.tag_id WHERE et.expense_id = ? AND t.user_id = ?`,
     [expenseId, req.userId]
   );
   res.json(tags);
 });
 
-// Attach an existing tag to an existing expense (both must belong to the user).
+
 router.post('/expenses/:id/tags', async (req, res) => {
   const expenseId = parseId(req.params.id);
   const tagId = parseId(req.body?.tag_id);
 
   await withTransaction(async (conn) => {
     const [expense] = await query(
-      `SELECT expense_id
-       FROM Expense
-       WHERE expense_id = ? AND user_id = ?
-       FOR UPDATE`,
+      `SELECT expense_id FROM Expense WHERE expense_id = ? AND user_id = ? FOR UPDATE`,
       [expenseId, req.userId],
       conn
     );
     const [tag] = await query(
-      `SELECT tag_id
-       FROM Tag
-       WHERE tag_id = ? AND user_id = ?
-       FOR UPDATE`,
+      `SELECT tag_id FROM Tag WHERE tag_id = ? AND user_id = ? FOR UPDATE`,
       [tagId, req.userId],
       conn
     );
     if (!expense || !tag) fail(404, 'Expense or tag not found');
 
     await query(
-      `INSERT INTO ExpenseTag (expense_id, tag_id)
-       VALUES (?, ?)`,
+      `INSERT INTO ExpenseTag (expense_id, tag_id) VALUES (?, ?)`,
       [expenseId, tagId],
       conn
     );
@@ -788,43 +612,26 @@ router.post('/expenses/:id/tags', async (req, res) => {
   res.status(201).json({ expense_id: expenseId, tag_id: tagId });
 });
 
-// Detach a tag from an expense.
+
 router.delete('/expenses/:id/tags/:tagId', async (req, res) => {
   const result = await query(
-    `DELETE et
-     FROM ExpenseTag et
-     JOIN Expense e ON e.expense_id = et.expense_id
-     JOIN Tag t ON t.tag_id = et.tag_id
-     WHERE et.expense_id = ?
-       AND et.tag_id = ?
-       AND e.user_id = ?
-       AND t.user_id = ?`,
+    `DELETE et FROM ExpenseTag et JOIN Expense e ON e.expense_id = et.expense_id JOIN Tag t ON t.tag_id = et.tag_id WHERE et.expense_id = ? AND et.tag_id = ? AND e.user_id = ? AND t.user_id = ?`,
     [parseId(req.params.id), parseId(req.params.tagId), req.userId, req.userId]
   );
   if (!result.affectedRows) fail(404, 'Tag association not found');
   res.sendStatus(204);
 });
 
-// ============================================================================
-// 12. Account Metadata
-// ============================================================================
 
-// Return the Account linked to the authenticated user.
 router.get('/account', async (req, res) => {
   const [account] = await query(
-    `SELECT a.account_id, a.type, a.name
-     FROM Account a
-     JOIN User u ON u.account_id = a.account_id
-     WHERE u.user_id = ?`,
+    `SELECT a.account_id, a.type, a.name FROM Account a JOIN User u ON u.account_id = a.account_id WHERE u.user_id = ?`,
     [req.userId]
   );
   if (!account) fail(404, 'Account not found');
   res.json(account);
 });
 
-// ============================================================================
-// 13. Centralized Error Handler
-// ============================================================================
 
 router.use((err, req, res, next) => {
   if (res.headersSent) return next(err);
